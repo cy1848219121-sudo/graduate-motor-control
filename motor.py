@@ -13,6 +13,8 @@ SPEED_HIGH_REGISTER = 0x0053
 SPEED_LOW_REGISTER = 0x0054
 TURNS_HIGH_REGISTER = 0x0055
 TURNS_LOW_REGISTER = 0x0056
+TARGET_POSITION_HIGH_REGISTER = 0x0057
+TARGET_POSITION_LOW_REGISTER = 0x0058
 
 WRITE_SINGLE_REGISTER = 0x06
 
@@ -134,6 +136,14 @@ class MotorDriverProtocol:
             self.write_register(TURNS_LOW_REGISTER, low_word, name="turns_low"),
         ]
 
+    def set_target_position(self, position: float) -> list[DriverCommand]:
+        """设置目标位置，按 float32 拆分到 0x0057 和 0x0058。"""
+        high_word, low_word = split_float32_to_words(position)
+        return [
+            self.write_register(TARGET_POSITION_HIGH_REGISTER, high_word, name="target_position_high"),
+            self.write_register(TARGET_POSITION_LOW_REGISTER, low_word, name="target_position_low"),
+        ]
+
     def build_motion_sequence(
         self,
         *,
@@ -164,4 +174,17 @@ class MotorDriverProtocol:
         commands.extend(self.set_speed(speed))
         commands.append(self.set_direction(forward))
         commands.extend(self.set_turns(turns))
+        return commands
+
+    def build_target_position_sequence(
+        self,
+        *,
+        speed: float,
+        position: float,
+    ) -> list[DriverCommand]:
+        """生成一组转到目标位置命令，目标位置正负值写入 0x0057 和 0x0058。"""
+        commands: list[DriverCommand] = []
+        commands.append(self.enable(True))
+        commands.extend(self.set_speed(speed))
+        commands.extend(self.set_target_position(position))
         return commands

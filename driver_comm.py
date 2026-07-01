@@ -24,18 +24,21 @@ except ImportError:
 
 
 ARROW_KEY_NAMES = {
-    "A": "UP",
-    "B": "DOWN",
+    "A": "DOWN",
+    "B": "UP",
     "C": "RIGHT",
     "D": "LEFT",
 }
-JOG_TURNS_PER_CHUNK = 15
+JOG_TURNS_PER_CHUNK_FR = 15
+JOG_TURNS_PER_CHUNK_DIR = 15
 FRAME_GAP_SECONDS = 0.03
 SEND_INTERVAL_SECONDS = 0.02
 ESC_SEQUENCE_TIMEOUT_SECONDS = 0.1
 KEY_RELEASE_TIMEOUT_SECONDS = 0.01
 MAX_CONTINUOUS_RUN_SECONDS = 5
 DIRECTION_CHANGE_SETTLE_SECONDS = 0.05
+DIRECTION_CHANGE_EXTRA_TURNS = 20.0
+DIRECTION_CHANGE_COMPENSATION_SPEED = 5000.0
 VERBOSE_SERIAL_LOG = True
 
 
@@ -53,6 +56,7 @@ class DriverControlConfig:
 class DriverControlState:
     active_direction: bool | None = None
     driver_direction: bool | None = None
+    driver_speed: float | None = None
     last_key_at: float = 0.0
     motion_started_at: float | None = None
     motor_enabled: bool = False
@@ -69,23 +73,23 @@ DRIVER_CONTROLS = (
     DriverControlConfig(
         driver_id=0x01,
         speed=8000.0,
-        turns_per_chunk=JOG_TURNS_PER_CHUNK,
+        turns_per_chunk=JOG_TURNS_PER_CHUNK_FR,
         forward_keys=("w", "W"),
         reverse_keys=("s", "S"),
         key_hint="W/S",
     ),
     DriverControlConfig(
         driver_id=0x02,
-        speed=2000.0,
-        turns_per_chunk=JOG_TURNS_PER_CHUNK,
+        speed=1000.0,
+        turns_per_chunk=JOG_TURNS_PER_CHUNK_DIR,
         forward_keys=("RIGHT",),
         reverse_keys=("LEFT",),
         key_hint="RIGHT/LEFT",
     ),
     DriverControlConfig(
         driver_id=0x03,
-        speed=2000.0,
-        turns_per_chunk=JOG_TURNS_PER_CHUNK,
+        speed=1000.0,
+        turns_per_chunk=JOG_TURNS_PER_CHUNK_DIR,
         forward_keys=("UP",),
         reverse_keys=("DOWN",),
         key_hint="UP/DOWN",
@@ -144,12 +148,18 @@ def send_jog_motion(
     protocol: MotorDriverProtocol,
     *,
     forward: bool,
+    speed: float,
     turns: float,
     driver_direction: bool | None,
+    driver_speed: float | None,
     motor_enabled: bool,
-) -> tuple[bool, bool]:
+) -> tuple[bool, float, bool]:
     """按当前驱动器状态补齐最少命令，只更新必要寄存器。"""
     commands: list[DriverCommand] = []
+
+    if driver_speed is None or driver_speed != speed:
+        commands.extend(protocol.set_speed(speed))
+        driver_speed = speed
 
     if driver_direction is None or driver_direction != forward:
         commands.append(protocol.set_direction(forward))
@@ -162,7 +172,7 @@ def send_jog_motion(
         motor_enabled = True
 
     send_commands(ser, commands)
-    return driver_direction, motor_enabled
+    return driver_direction, driver_speed, motor_enabled
 
 
 def stop_motor(
@@ -175,7 +185,7 @@ def stop_motor(
     """按需先清零圈数，再失能驱动器并打印原因。"""
     if zero_turns_first:
         send_commands(ser, protocol.set_turns(0.0))
-    #send_command(ser, protocol.disable())
+    send_command(ser, protocol.disable())
     print(reason, flush=True)
 
 
@@ -247,8 +257,12 @@ def handle_motion_key(
     state = controller.state
     config = controller.config
     protocol = controller.protocol
+    direction_changed = (
+        state.driver_direction is not None
+        and state.driver_direction != desired_direction
+    )
 
-    if state.driver_direction is (not desired_direction) and state.motor_enabled:
+    if direction_changed and state.motor_enabled:
         direction_label = "正转" if desired_direction else "反转"
         stop_motor(ser, protocol, f"驱动器{config.driver_id} 检测到方向切换，先失能再切到{direction_label}。")
         state.motor_enabled = False
@@ -274,12 +288,26 @@ def handle_motion_key(
         state.motion_started_at = None
         exit(1)
 
-    state.driver_direction, state.motor_enabled = send_jog_motion(
+    jog_turns = config.turns_per_chunk
+    jog_speed = config.speed
+    if direction_changed:
+        jog_turns += DIRECTION_CHANGE_EXTRA_TURNS
+        jog_speed = DIRECTION_CHANGE_COMPENSATION_SPEED
+        print(
+            f"驱动器{config.driver_id} 换向补偿: 本次下发 {jog_turns:g} 个单位，"
+            f"其中补偿 {DIRECTION_CHANGE_EXTRA_TURNS:g} 个单位，"
+            f"补偿速度 {jog_speed:g}。",
+            flush=True,
+        )
+
+    state.driver_direction, state.driver_speed, state.motor_enabled = send_jog_motion(
         ser,
         protocol,
         forward=desired_direction,
-        turns=config.turns_per_chunk,
+        speed=jog_speed,
+        turns=jog_turns,
         driver_direction=state.driver_direction,
+        driver_speed=state.driver_speed,
         motor_enabled=state.motor_enabled,
     )
 
@@ -386,6 +414,7 @@ def main() -> None:
         for controller in controllers:
             send_command(ser, controller.protocol.disable())
             send_commands(ser, controller.protocol.set_speed(controller.config.speed))
+            controller.state.driver_speed = controller.config.speed
         control_loop(ser, controllers, stop_event)
     except KeyboardInterrupt:
         print("\n用户中断，准备退出。")
